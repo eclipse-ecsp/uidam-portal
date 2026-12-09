@@ -40,8 +40,8 @@ jest.mock('@/utils/tokenManager', () => ({
 // Mock fetch globally
 global.fetch = jest.fn();
 
-// Mock localStorage
-const mockLocalStorage = (() => {
+// Mock sessionStorage
+const mockSessionStorage = (() => {
   let store: Record<string, string> = {};
   return {
     getItem: (key: string) => store[key] || null,
@@ -51,18 +51,18 @@ const mockLocalStorage = (() => {
   };
 })();
 
-Object.defineProperty(window, 'localStorage', { value: mockLocalStorage });
+Object.defineProperty(window, 'sessionStorage', { value: mockSessionStorage });
 
 describe('UserService', () => {
   beforeEach(() => {
-    // Setup mock token in localStorage
-    mockLocalStorage.setItem('uidam_admin_token', 'mock-token');
-    mockLocalStorage.setItem('uidam_token_expires_at', String(Date.now() + 3600000)); // 1 hour from now
+    // Setup mock token in sessionStorage
+    mockSessionStorage.setItem('uidam_admin_token', 'mock-token');
+    mockSessionStorage.setItem('uidam_token_expires_at', String(Date.now() + 3600000)); // 1 hour from now
   });
 
   afterEach(() => {
     jest.clearAllMocks();
-    mockLocalStorage.clear();
+    mockSessionStorage.clear();
   });
 
   const mockUser: User = {
@@ -768,6 +768,36 @@ describe('UserService', () => {
           expect.anything()
         );
       });
+
+      it('should throw when no token is stored', async () => {
+        mockSessionStorage.removeItem('uidam_admin_token');
+        await expect(UserService.getSelfUser()).rejects.toThrow('Authentication token not found');
+      });
+
+      it('should add user-id header when JWT contains user_id claim', async () => {
+        const payload = btoa(JSON.stringify({ user_id: 'uid-42' }));
+        const fakeJwt = `header.${payload}.signature`;
+        mockSessionStorage.setItem('uidam_admin_token', fakeJwt);
+
+        const mockResponse = { code: 'SUCCESS', data: mockUser };
+        (global.fetch as jest.Mock).mockResolvedValue({ json: async () => mockResponse });
+
+        await UserService.getSelfUser();
+
+        const callHeaders = (global.fetch as jest.Mock).mock.calls[0][1].headers as Record<string, string>;
+        expect(callHeaders['user-id']).toBe('uid-42');
+      });
+
+      it('should omit user-id header when JWT is malformed', async () => {
+        mockSessionStorage.setItem('uidam_admin_token', 'not.a.valid.jwt.at.all');
+
+        const mockResponse = { code: 'SUCCESS', data: mockUser };
+        (global.fetch as jest.Mock).mockResolvedValue({ json: async () => mockResponse });
+
+        // Should not throw
+        const result = await UserService.getSelfUser();
+        expect(result.code).toBe('SUCCESS');
+      });
     });
 
     describe('updateSelfUser', () => {
@@ -782,6 +812,25 @@ describe('UserService', () => {
         const result = await UserService.updateSelfUser(patches);
 
         expect(result.code).toBe('SUCCESS');
+      });
+
+      it('should throw when no token is stored', async () => {
+        mockSessionStorage.removeItem('uidam_admin_token');
+        const patches = [{ op: 'replace', path: '/firstName', value: 'X' } as const];
+        await expect(UserService.updateSelfUser(patches)).rejects.toThrow('Authentication token not found');
+      });
+
+      it('should send PATCH to /v1/users/self', async () => {
+        const patches = [{ op: 'replace', path: '/email', value: 'new@test.com' } as const];
+        const mockResponse = { code: 'SUCCESS', data: mockUser };
+        (global.fetch as jest.Mock).mockResolvedValue({ json: async () => mockResponse });
+
+        await UserService.updateSelfUser(patches);
+
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining('/v1/users/self'),
+          expect.objectContaining({ method: 'PATCH', body: JSON.stringify(patches) })
+        );
       });
     });
 
@@ -820,13 +869,14 @@ describe('UserService', () => {
 
   describe('User Attributes', () => {
     describe('getUserAttributes', () => {
-      it('should fetch user attributes', async () => {
+      it('should fetch additional user attributes', async () => {
         const mockAttributes = [
           { name: 'department', mandatory: true },
           { name: 'location', mandatory: false }
         ];
         const mockResponse = { code: 'SUCCESS', data: mockAttributes };
         (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
           json: async () => mockResponse
         });
 
@@ -834,7 +884,7 @@ describe('UserService', () => {
 
         expect(result.data).toEqual(mockAttributes);
         expect(global.fetch).toHaveBeenCalledWith(
-          `${API_CONFIG.API_BASE_URL}/v1/users/attributes`,
+          `${API_CONFIG.API_BASE_URL}/v1/users/attributes/additional`,
           expect.anything()
         );
       });
@@ -848,6 +898,7 @@ describe('UserService', () => {
 
         const mockResponse = { code: 'SUCCESS', data: attributes };
         (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
           json: async () => mockResponse
         });
 
@@ -861,6 +912,148 @@ describe('UserService', () => {
             body: JSON.stringify(attributes)
           })
         );
+      });
+    });
+
+    describe('deleteUserAttribute', () => {
+      it('should delete an attribute by name', async () => {
+        const mockResponse = { code: 'SUCCESS' };
+        (global.fetch as jest.Mock).mockResolvedValue({
+          json: async () => mockResponse,
+          ok: true,
+          text: async () => ''
+        });
+
+        await UserService.deleteUserAttribute('department');
+
+        expect(global.fetch).toHaveBeenCalledWith(
+          `${API_CONFIG.API_BASE_URL}/v1/users/attributes/department`,
+          expect.objectContaining({ method: 'DELETE' })
+        );
+      });
+
+      it('should throw a descriptive error when the delete fails', async () => {
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ message: 'Attribute not found' })
+        });
+
+        await expect(UserService.deleteUserAttribute('missing')).rejects.toThrow('Attribute not found');
+      });
+    });
+  });
+
+  describe('Per-user Attribute Values', () => {
+    describe('getUserAttributeValues', () => {
+      it('should fetch a user\'s attribute values as an array', async () => {
+        const mockValues = [{ name: 'department', value: 'Engineering' }];
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
+          text: async () => JSON.stringify(mockValues)
+        });
+
+        const result = await UserService.getUserAttributeValues('1');
+
+        expect(result.data).toEqual(mockValues);
+        expect(global.fetch).toHaveBeenCalledWith(
+          `${API_CONFIG.API_BASE_URL}/v1/users/1/attributes/values`,
+          expect.objectContaining({ method: 'GET' })
+        );
+      });
+
+      it('should normalize a plain name->value map into an array of pairs', async () => {
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
+          text: async () => JSON.stringify({ department: 'Engineering', location: 'BLR' })
+        });
+
+        const result = await UserService.getUserAttributeValues('1');
+
+        expect(result.data).toEqual([
+          { name: 'department', value: 'Engineering' },
+          { name: 'location', value: 'BLR' },
+        ]);
+      });
+
+      it('should pass through an already-enveloped response', async () => {
+        const mockResponse = { code: 'SUCCESS', data: [{ name: 'department', value: 'Engineering' }] };
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
+          text: async () => JSON.stringify(mockResponse)
+        });
+
+        const result = await UserService.getUserAttributeValues('1');
+
+        expect(result).toEqual(mockResponse);
+      });
+
+      it('should throw a descriptive error instead of treating an error body as attribute values', async () => {
+        const problemDetails = { detail: 'No static resource v1/users/attributes/values.', status: 404, title: 'Not Found' };
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify(problemDetails)
+        });
+
+        await expect(UserService.getUserAttributeValues('1')).rejects.toThrow('No static resource v1/users/attributes/values.');
+      });
+    });
+
+    describe('updateUserAttributeValues', () => {
+      it('should PUT the attribute values for a user', async () => {
+        const values = [{ name: 'department', value: 'Engineering' }];
+        const mockResponse = { code: 'SUCCESS', data: values };
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
+          json: async () => mockResponse
+        });
+
+        const result = await UserService.updateUserAttributeValues('1', values);
+
+        expect(result.code).toBe('SUCCESS');
+        expect(global.fetch).toHaveBeenCalledWith(
+          `${API_CONFIG.API_BASE_URL}/v1/users/1/attributes/values`,
+          // The array of {name, value} pairs is converted to a name->value map before sending
+          expect.objectContaining({ method: 'PUT', body: JSON.stringify({ department: 'Engineering' }) })
+        );
+      });
+
+      it('should throw instead of reporting success when the backend rejects the update', async () => {
+        const values = [{ name: 'department', value: 'Engineering' }];
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ message: 'Invalid attribute value' })
+        });
+
+        await expect(UserService.updateUserAttributeValues('1', values)).rejects.toThrow('Invalid attribute value');
+      });
+    });
+
+    describe('deleteUserAttributeValue', () => {
+      it('should delete a stored value by attribute name', async () => {
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: true,
+          text: async () => ''
+        });
+
+        await UserService.deleteUserAttributeValue('1', 'department');
+
+        expect(global.fetch).toHaveBeenCalledWith(
+          `${API_CONFIG.API_BASE_URL}/v1/users/1/attributes/values/department`,
+          expect.objectContaining({ method: 'DELETE' })
+        );
+      });
+
+      it('should throw a descriptive error when the delete fails', async () => {
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: false,
+          status: 500,
+          text: async () => JSON.stringify({ message: 'Server error' })
+        });
+
+        await expect(UserService.deleteUserAttributeValue('1', 'department')).rejects.toThrow('Server error');
       });
     });
   });
@@ -1299,8 +1492,8 @@ describe('UserService', () => {
   // Password Reset Request Tests
   describe('Password Reset Request', () => {
     beforeEach(() => {
-      // Clear localStorage and mocks before each test
-      mockLocalStorage.clear();
+      // Clear sessionStorage and mocks before each test
+      mockSessionStorage.clear();
       jest.clearAllMocks();
     });
 
@@ -1311,7 +1504,7 @@ describe('UserService', () => {
         const payload = btoa(JSON.stringify({ user_id: '12345', username: 'testuser', exp: Date.now() + 3600000 }));
         const mockToken = `${header}.${payload}.signature`;
         
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: true,
@@ -1336,7 +1529,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '999', username: 'admin' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         const mockResponse = {
           status: 'success',
@@ -1358,7 +1551,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '123' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         const mockErrorResponse = {
           status: 'error',
@@ -1381,7 +1574,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '123' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1396,7 +1589,7 @@ describe('UserService', () => {
 
       it('should handle JWT decoding failures', async () => {
         // Set an invalid JWT token (not base64 encoded properly)
-        mockLocalStorage.setItem('uidam_admin_token', 'invalid.token.here');
+        mockSessionStorage.setItem('uidam_admin_token', 'invalid.token.here');
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'
@@ -1408,7 +1601,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ username: 'testuser', email: 'test@example.com' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'
@@ -1419,7 +1612,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '999' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1436,7 +1629,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '123' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1449,8 +1642,8 @@ describe('UserService', () => {
         );
       });
 
-      it('should throw error when token is missing from localStorage', async () => {
-        // localStorage is empty (cleared in beforeEach)
+      it('should throw error when token is missing from sessionStorage', async () => {
+        // sessionStorage is empty (cleared in beforeEach)
         
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Authentication token not found'
@@ -1463,7 +1656,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '123' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1483,7 +1676,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '123' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1500,7 +1693,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const payload = btoa(JSON.stringify({ user_id: '456' }));
         const mockToken = `${header}.${payload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         (global.fetch as jest.Mock).mockResolvedValueOnce({
           ok: false,
@@ -1518,7 +1711,7 @@ describe('UserService', () => {
       it('should handle token with only 2 parts (invalid format)', async () => {
         // JWT should have 3 parts: header.payload.signature
         const invalidToken = 'header.payload';
-        mockLocalStorage.setItem('uidam_admin_token', invalidToken);
+        mockSessionStorage.setItem('uidam_admin_token', invalidToken);
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'
@@ -1527,7 +1720,7 @@ describe('UserService', () => {
 
       it('should handle token with more than 3 parts', async () => {
         const invalidToken = 'part1.part2.part3.part4';
-        mockLocalStorage.setItem('uidam_admin_token', invalidToken);
+        mockSessionStorage.setItem('uidam_admin_token', invalidToken);
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'
@@ -1536,7 +1729,7 @@ describe('UserService', () => {
 
       it('should handle token with malformed base64 payload', async () => {
         const mockToken = 'valid-header.invalid-base64!@#$.valid-signature';
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'
@@ -1547,7 +1740,7 @@ describe('UserService', () => {
         const header = btoa(JSON.stringify({ alg: 'HS256' }));
         const invalidPayload = btoa('{ invalid json }');
         const mockToken = `${header}.${invalidPayload}.signature`;
-        mockLocalStorage.setItem('uidam_admin_token', mockToken);
+        mockSessionStorage.setItem('uidam_admin_token', mockToken);
 
         await expect(UserService.requestPasswordReset()).rejects.toThrow(
           'Failed to extract user ID from authentication token'

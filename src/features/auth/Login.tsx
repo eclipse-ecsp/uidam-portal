@@ -15,7 +15,7 @@
 *
 * <p>SPDX-License-Identifier: Apache-2.0
 ********************************************************************************/
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Box,
   Typography,
@@ -24,23 +24,53 @@ import {
   Card,
   CardContent,
   CircularProgress,
+  TextField,
 } from '@mui/material';
 import {
   Login as LoginIcon,
 } from '@mui/icons-material';
 import { useDispatch, useSelector } from 'react-redux';
+import { useNavigate, useParams } from 'react-router-dom';
 import { RootState } from '@store/index';
-import { loginStart, loginFailure } from '@store/slices/authSlice';
+import { loginStart, loginFailure, resetLoading } from '@store/slices/authSlice';
 import { authService } from '@services/auth.service';
+
+const TENANT_ID_STORAGE_KEY = 'uidam_tenant_id';
 
 const Login: React.FC = () => {
   const dispatch = useDispatch();
-  const { isLoading, error } = useSelector((state: RootState) => state.auth);
+  const navigate = useNavigate();
+  const { tenantId: tenantIdFromUrl } = useParams<{ tenantId: string }>();
+  const { isLoading, error, isAuthenticated } = useSelector((state: RootState) => state.auth);
+
+  // Reset stuck loading state when user navigates back from OAuth redirect
+  useEffect(() => {
+    dispatch(resetLoading());
+  }, [dispatch]);
+  const [tenantId, setTenantId] = useState<string>(
+    tenantIdFromUrl?.toLowerCase()
+    ?? sessionStorage.getItem(TENANT_ID_STORAGE_KEY)
+    ?? ''
+  );
+
+  // Restore this tab's authenticated route after a reload.
+  useEffect(() => {
+    if (isAuthenticated) {
+      const stored = sessionStorage.getItem(TENANT_ID_STORAGE_KEY) ?? '';
+      navigate(stored ? `/uidam/${stored}/dashboard` : '/login', { replace: true });
+    }
+  }, [isAuthenticated, navigate]);
 
   const handleLogin = async () => {
     dispatch(loginStart());
-    
+
     try {
+      const tid = tenantId.trim().toLowerCase();
+      // Validate tenant before committing to an OAuth redirect.
+      // If the auth server returns TENANT_RESOLUTION_FAILED, an error is thrown
+      // here and displayed on this page — the redirect never happens.
+      await authService.validateTenant(tid);
+      sessionStorage.setItem(TENANT_ID_STORAGE_KEY, tid);
       // Redirect to OAuth2 authorization server
       await authService.initiateLogin();
     } catch (err) {
@@ -88,6 +118,16 @@ const Login: React.FC = () => {
             </Alert>
           )}
 
+          <TextField
+            fullWidth
+            label="Tenant ID"
+            placeholder="e.g. SDP, ECSP"
+            value={tenantId}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTenantId(e.target.value)}
+            sx={{ mb: 3 }}
+            inputProps={{ 'aria-label': 'Tenant ID' }}
+          />
+
           <Box textAlign="center">
             <Typography variant="body1" color="text.secondary" paragraph>
               Click the button below to sign in through the UIDAM Authorization Server.
@@ -98,7 +138,7 @@ const Login: React.FC = () => {
               variant="contained"
               size="large"
               onClick={handleLogin}
-              disabled={isLoading}
+              disabled={isLoading || !tenantId.trim()}
               startIcon={isLoading ? <CircularProgress size={20} /> : <LoginIcon />}
               sx={{ mt: 2, py: 1.5, px: 4 }}
             >
